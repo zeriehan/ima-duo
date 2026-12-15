@@ -164,6 +164,12 @@ interface ImaDuoSettings {
    */
   downloadNoteImages: boolean;
   /**
+   * 拉取笔记图片时直接内联成 base64（默认关），不落地成本地文件。
+   * 对应使用者来信的诉求：图留在笔记正文里，双向同步都不用再在「本地文件 ↔ base64」之间转换。
+   * 开启后优先于 downloadNoteImages / noteImageFolder；代价是笔记体积变大（约 1/3）。
+   */
+  inlineNoteImagesAsBase64: boolean;
+  /**
    * 图片存哪：
    *  - "sibling"（默认）：笔记同级目录下的 `noteImageFolder`（默认 `attachments`），跟着笔记走
    *  - "obsidian"：按 Obsidian 自己的「附件默认位置」设置（`attachmentFolderPath`）
@@ -211,6 +217,7 @@ const DEFAULT_SETTINGS: ImaDuoSettings = {
   pulledPaths: [],
   enableDebugLog: false,
   downloadNoteImages: true,
+  inlineNoteImagesAsBase64: false,
   noteImageLocation: "sibling",
   noteImageFolder: "attachments",
   autoSyncEnabled: false,
@@ -619,8 +626,13 @@ export default class ImaDuoPlugin extends Plugin {
 
   /** 传给 sync 层的图片目录回调；关掉时给 undefined（正文原样写入，只保留外链） */
   private imageDirOption(): ((notePath: string) => string) | undefined {
-    if (!this.settings.downloadNoteImages) return undefined;
+    if (!this.settings.downloadNoteImages || this.settings.inlineNoteImagesAsBase64) return undefined;
     return (p) => this.noteImageDirFor(p) ?? "";
+  }
+
+  /** 拉取时是否把图片内联成 base64（优先于落盘） */
+  private inlineImagesOption(): boolean {
+    return this.settings.inlineNoteImagesAsBase64 === true;
   }
 
   /**
@@ -1966,6 +1978,7 @@ export default class ImaDuoPlugin extends Plugin {
           nb.id === "" ? null : nb,
           (m) => this.log(m),
           this.imageDirOption(),
+          this.inlineImagesOption(),
         );
         await this.rememberPulled(r.paths);
         new Notice(
@@ -2018,6 +2031,7 @@ export default class ImaDuoPlugin extends Plugin {
           nestKbName: ref ? ref.nestKbName : false,
           skipOldVersions: this.settings.skipOldVersions !== false,
           imageDirFor: this.imageDirOption(),
+          inlineImagesAsBase64: this.inlineImagesOption(),
           skipFolders: this.recycleSkipFolders(),
         },
         (m) => this.log(m),
@@ -2127,6 +2141,7 @@ export default class ImaDuoPlugin extends Plugin {
           null,
           (m) => this.log(m),
           this.imageDirOption(),
+          this.inlineImagesOption(),
         );
         stat.created += r.created;
         stat.updated += r.updated;
@@ -2154,6 +2169,7 @@ export default class ImaDuoPlugin extends Plugin {
                 nestKbName: prof.nestKbName,
                 skipOldVersions: this.settings.skipOldVersions !== false,
                 imageDirFor: this.imageDirOption(),
+                inlineImagesAsBase64: this.inlineImagesOption(),
                 skipFolders: this.recycleSkipFolders(),
               },
               (m) => this.log(m),
@@ -3574,6 +3590,27 @@ class ImaDuoSettingTab extends PluginSettingTab {
         }),
       );
 
+    // 来信诉求：拉取时把图片以 base64 内联进笔记，不落地文件 —— 双向同步都不用再转换
+    new Setting(pullBox)
+      .setName("把图片内联成 base64（不落地文件）")
+      .setDesc(
+        richDesc((w) => {
+          w.appendText(
+            "开启后拉取笔记里的图片会直接变成 ");
+          w.createEl("code", { text: "data:image/...;base64,..." });
+          w.appendText(
+            " 写进正文，不再下载成附件文件。这样来回同步时图片始终留在笔记里，不会在「本地文件 ↔ base64」之间反复转换，也不会堆一堆图片附件。拉取写进本地文件、没有体积上限，图多大都内联（推送侧才有 1.5MB / 4MB 限制）。代价是笔记体积会变大（约多 1/3）、图片不便单独管理。开启后上面的「下载笔记里的图片」与存图设置都不再生效。",
+          );
+        }),
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.inlineNoteImagesAsBase64 === true).onChange(async (v) => {
+          this.plugin.settings.inlineNoteImagesAsBase64 = v;
+          await this.plugin.saveSettings();
+          syncImageRows();
+        }),
+      );
+
     const imgModeSetting = new Setting(pullBox)
       .setName("图片存到哪")
       .setDesc(
@@ -3610,7 +3647,8 @@ class ImaDuoSettingTab extends PluginSettingTab {
       );
 
     const syncImageRows = () => {
-      const on = this.plugin.settings.downloadNoteImages !== false;
+      const inline = this.plugin.settings.inlineNoteImagesAsBase64 === true;
+      const on = !inline && this.plugin.settings.downloadNoteImages !== false;
       const sibling = this.plugin.settings.noteImageLocation !== "obsidian";
       const disable = (s: Setting, off: boolean) => {
         const f = (s as unknown as { setDisabled?: (v: boolean) => void }).setDisabled;

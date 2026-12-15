@@ -1128,6 +1128,48 @@ export interface LocalizeResult {
 }
 
 /**
+ * 把正文里的图片链接交给 resolve 改写，resolve 返回 null = 保留原文。
+ * Markdown `![]()` 与 HTML `<img src>` 两种写法都覆盖；「下载落盘」和「内联 base64」
+ * 共用这一套扫描，避免两条路径的正则各写一遍、日后一处改一处漏。
+ */
+async function rewriteImageLinks(
+  content: string,
+  resolve: (raw: string) => Promise<string | null>,
+): Promise<string> {
+  // ① Markdown 图片：![alt](url "title")，url 可能是 <...> 包起来、可能是超长 data URI
+  let out = "";
+  let last = 0;
+  const mdRe = /!\[([^\]]*)\]\(\s*(<[^>]*>|[^\s)]+)(?:\s+["'][^"']*["'])?\s*\)/g;
+  for (const m of content.matchAll(mdRe)) {
+    const idx = m.index || 0;
+    const link = await resolve(m[2]);
+    out += content.slice(last, idx);
+    out += link ? `![${m[1]}](${link})` : m[0];
+    last = idx + m[0].length;
+  }
+  out += content.slice(last);
+
+  // ② HTML <img src="...">：只换 src，其余属性原样保留
+  let html = "";
+  last = 0;
+  const tagRe = /<img\b[^>]*>/gi;
+  for (const m of out.matchAll(tagRe)) {
+    const idx = m.index || 0;
+    const tag = m[0];
+    const sm = /\bsrc\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
+    let nextTag = tag;
+    if (sm) {
+      const link = await resolve(sm[2] !== undefined ? sm[2] : sm[3]);
+      if (link) nextTag = tag.replace(sm[0], `src="${link}"`);
+    }
+    html += out.slice(last, idx) + nextTag;
+    last = idx + tag.length;
+  }
+  html += out.slice(last);
+  return html;
+}
+
+/**
  * 把正文里的图片落成本地文件并改写链接。
  * `dirFor(notePath)` 决定存哪（返回 vault 相对目录，"" = 根）。
  * 只处理 IMA 自己的图片域名与 data: URI —— 别人家的外链不动，免得替用户抓一堆网图。
@@ -1205,38 +1247,70 @@ export async function localizeNoteImages(
     return link;
   };
 
-  // ① Markdown 图片：![alt](url "title")，url 可能是 <...> 包起来、可能是超长 data URI
-  let out = "";
-  let last = 0;
-  const mdRe = /!\[([^\]]*)\]\(\s*(<[^>]*>|[^\s)]+)(?:\s+["'][^"']*["'])?\s*\)/g;
-  for (const m of content.matchAll(mdRe)) {
-    const idx = m.index || 0;
-    const link = await resolve(m[2]);
-    out += content.slice(last, idx);
-    out += link ? `![${m[1]}](${link})` : m[0];
-    last = idx + m[0].length;
-  }
-  out += content.slice(last);
+  return { text: await rewriteImageLinks(content, resolve), saved, failed };
+}
 
-  // ② HTML <img src="...">：只换 src，其余属性原样保留
-  let html = "";
-  last = 0;
-  const tagRe = /<img\b[^>]*>/gi;
-  for (const m of out.matchAll(tagRe)) {
-    const idx = m.index || 0;
-    const tag = m[0];
-    const sm = /\bsrc\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
-    let nextTag = tag;
-    if (sm) {
-      const link = await resolve(sm[2] !== undefined ? sm[2] : sm[3]);
-      if (link) nextTag = tag.replace(sm[0], `src="${link}"`);
+/**
+ * 拉取时把正文里的图片**内联成 base64**（不落盘）。给不想在「本地文件 ↔ base64」之间
+ * 来回转换的用户用：拉回的笔记里图就是 `data:image/...;base64,...`，再推回 IMA 时
+ * `inlineLocalImages` 见 data URI 原样保留 —— 两向都不动它，不产生垃圾附件、不抖版本。
+ *
+ * - 已是 `data:image/...` 的：原样保留（本来就内联了）
+ * - IMA 签名外链：下载字节 → 内联 base64
+ * - 别人的外链：不动，免得替用户抓网图
+ *
+ * 拉取侧**不设体积上限**：写进本地 md 文件不受 IMA 正文接口限制，图多大都内联；
+ * 体积上限是推送侧的事（InlineImageOpts / DEFAULT_INLINE_LIMITS，在 inlineLocalImages 里用）。
+ */
+export async function inlineFetchedImages(
+  content: string,
+  client: ImaClient,
+  onLog?: (msg: string) => void,
+): Promise<{ text: string; inlined: number; failed: number }> {
+  const seen = new Map<string, string | null>();
+  let inlined = 0;
+  let failed = 0;
+
+  const resolve = async (raw: string): Promise<string | null> => {
+    const src = raw.trim().replace(/^<|>$/g, "").replace(/\\&/g, "&").replace(/&amp;/g, "&");
+    const key = src;
+    if (seen.has(key)) return seen.get(key) ?? null;
+
+    if (/^data:image\//i.test(src)) {
+      seen.set(key, null); // 已内联，原样保留
+      return null;
     }
-    html += out.slice(last, idx) + nextTag;
-    last = idx + tag.length;
-  }
-  html += out.slice(last);
+    if (!IMA_IMAGE_HOST.test(src)) {
+      seen.set(key, null); // 别人的外链，不动
+      return null;
+    }
 
-  return { text: html, saved, failed };
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await client.downloadBuffer(src);
+    } catch (e) {
+      failed++;
+      seen.set(key, null);
+      onLog && onLog(`图片下载失败（保留原链接）${src.slice(0, 100)}：${String(e)}`);
+      return null;
+    }
+    if (!bytes || bytes.byteLength === 0) {
+      failed++;
+      seen.set(key, null);
+      onLog && onLog(`图片内容为空（保留原链接）${src.slice(0, 100)}`);
+      return null;
+    }
+
+    const ext = imageExtOf(src) || sniffImageExt(new Uint8Array(bytes)) || "png";
+    const mime = MIME_BY_EXT[ext] || `image/${ext}`;
+    const uri = `data:${mime};base64,${Buffer.from(new Uint8Array(bytes)).toString("base64")}`;
+    seen.set(key, uri);
+    inlined++;
+    onLog && onLog(`图片内联 base64（${bytes.byteLength} 字节）← ${src.slice(0, 80)}`);
+    return uri;
+  };
+
+  return { text: await rewriteImageLinks(content, resolve), inlined, failed };
 }
 
 // ───────────────────────── 推送：把本地图片内联进正文 ─────────────────────────
@@ -1325,7 +1399,7 @@ export async function inlineLocalImages(
     if (!mime) {
       cache.set(p, null);
       skipped++;
-      onLog && onLog(`图片未内联（不是常见图片格式）：${p}`);
+      onLog && onLog(`图片上传失败（不是常见图片格式）：${p}`);
       return null;
     }
     let bytes: ArrayBuffer;
@@ -1340,13 +1414,13 @@ export async function inlineLocalImages(
     if (bytes.byteLength > maxSingle) {
       cache.set(p, null);
       skipped++;
-      onLog && onLog(`图片超过单张上限 ${Math.round(maxSingle / 1024)}KB，未内联：${p}`);
+      onLog && onLog(`图片超过单张上限 ${Math.round(maxSingle / 1024)}KB，上传失败：${p}`);
       return null;
     }
     if (total + bytes.byteLength > maxTotal) {
       cache.set(p, null);
       skipped++;
-      onLog && onLog(`图片总量超过 ${Math.round(maxTotal / 1024)}KB，这篇余下的图未内联：${p}`);
+      onLog && onLog(`图片总量超过 ${Math.round(maxTotal / 1024)}KB，这篇余下的图上传失败：${p}`);
       return null;
     }
     total += bytes.byteLength;
@@ -1426,6 +1500,7 @@ export async function pullNotes(
   notebook: { id: string; name: string } | null,
   onLog?: (msg: string) => void,
   imageDirFor?: (notePath: string) => string,
+  inlineImagesAsBase64?: boolean,
 ): Promise<PullResult> {
   let groups: { name: string; notes: any[] }[] = [];
   if (!notebook || notebook.id === "") {
@@ -1453,7 +1528,9 @@ export async function pullNotes(
         const url = await client.exportNoteUrl(note.note_id);
         const txt = await client.downloadText(url);
         let body = txt;
-        if (imageDirFor && body) {
+        if (inlineImagesAsBase64 && body) {
+          body = (await inlineFetchedImages(body, client, onLog)).text;
+        } else if (imageDirFor && body) {
           body = (await localizeNoteImages(body, p, client, vault, imageDirFor, onLog)).text;
         }
         const outcome = await writeTextReconciled(vault, p, body);
@@ -1497,6 +1574,11 @@ export interface KbPullOpts {
    * 返回图片存放目录（vault 相对路径，"" = 根）。不传 = 保持原样（只有外链）。
    */
   imageDirFor?: (notePath: string) => string;
+  /**
+   * 拉取笔记图片时内联成 base64 而不是落盘（默认 false）。开启后优先于 imageDirFor。
+   * 适合不想在「本地文件 ↔ base64」之间来回转换、也不介意笔记体积变大的用户。
+   */
+  inlineImagesAsBase64?: boolean;
   /** 拉取时整棵跳过的文件夹名（回收站）：里面的条目是 IMA 侧的旧版/已删内容 */
   skipFolders?: string[];
 }
@@ -1569,8 +1651,10 @@ export async function pullKnowledgeBase(
             const content = await client.getDocContent(docId);
             const p = joinPath(relDir, `${title}.md`);
             let text = content || "";
-            // 笔记里的图片是签名外链 / base64，不落盘就是"看得见但打不开"
-            if (opts.imageDirFor && text) {
+            // 笔记里的图片是签名外链 / base64：默认落盘，开了内联开关就直接内联 base64
+            if (opts.inlineImagesAsBase64 && text) {
+              text = (await inlineFetchedImages(text, client, onLog)).text;
+            } else if (opts.imageDirFor && text) {
               text = (await localizeNoteImages(text, p, client, vault, opts.imageDirFor, onLog)).text;
             }
             tallyPull(await writeTextReconciled(vault, p, text), p, `笔记 ${title}`);
